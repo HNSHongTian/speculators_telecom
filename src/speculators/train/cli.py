@@ -133,6 +133,34 @@ def _resolve_norm_eps(verifier_config: PretrainedConfig) -> float:
     )
 
 
+def _resolve_draft_head_dim(
+    verifier_config: PretrainedConfig,
+    raw_config: dict | None = None,
+) -> int | None:
+    """Resolve the draft attention head width, honoring explicit config fields.
+
+    Some verifier configs (notably MLA models) do not expose ``head_dim`` on the
+    loaded config object even though they save ``qk_nope_head_dim`` and
+    ``qk_rope_head_dim``. When the raw ``config.json`` is available it is
+    authoritative: a runtime-only ``head_dim`` must not mask the saved MLA
+    dimensions.
+    """
+    if raw_config is not None:
+        head_dim = raw_config.get("head_dim")
+        qk_nope_head_dim = raw_config.get("qk_nope_head_dim")
+        qk_rope_head_dim = raw_config.get("qk_rope_head_dim")
+    else:
+        head_dim = getattr(verifier_config, "head_dim", None)
+        qk_nope_head_dim = getattr(verifier_config, "qk_nope_head_dim", None)
+        qk_rope_head_dim = getattr(verifier_config, "qk_rope_head_dim", None)
+
+    if head_dim is not None:
+        return head_dim
+    if qk_nope_head_dim is not None and qk_rope_head_dim is not None:
+        return qk_nope_head_dim + qk_rope_head_dim
+    return None
+
+
 def create_transformer_layer_config(  # noqa: C901
     verifier_name_or_path: str,
     num_layers: int,
@@ -176,6 +204,22 @@ def create_transformer_layer_config(  # noqa: C901
     if hasattr(verifier_config, "text_config"):
         verifier_config = verifier_config.text_config
 
+    # MLA verifiers can expose qk_nope_head_dim/qk_rope_head_dim without a
+    # head_dim. Read the saved config so the draft head width follows the file
+    # rather than a runtime-only attribute injected by Transformers.
+    raw_verifier_config: dict | None = None
+    if (
+        getattr(verifier_config, "qk_nope_head_dim", None) is not None
+        and getattr(verifier_config, "qk_rope_head_dim", None) is not None
+    ):
+        raw_verifier_config, _ = PretrainedConfig.get_config_dict(
+            verifier_name_or_path,
+            trust_remote_code=trust_remote_code,
+        )
+        raw_text_config = raw_verifier_config.get("text_config")
+        if isinstance(raw_text_config, dict):
+            raw_verifier_config = raw_text_config
+
     if getattr(verifier_config, "is_heterogeneous", False) and hasattr(
         verifier_config, "allow_global_per_layer_attribute_access"
     ):
@@ -201,7 +245,7 @@ def create_transformer_layer_config(  # noqa: C901
             "nor 'hidden_activation'"
         )
 
-    head_dim = getattr(verifier_config, "head_dim", None)
+    head_dim = _resolve_draft_head_dim(verifier_config, raw_verifier_config)
     num_attention_heads = verifier_config.num_attention_heads
     num_key_value_heads = verifier_config.num_key_value_heads
     resolved_hidden_size = verifier_config.hidden_size

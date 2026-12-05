@@ -31,6 +31,7 @@ from speculators.models.eagle3 import Eagle3DraftModel, Eagle3SpeculatorConfig
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 from speculators.train.cli import (
     _build_from_config_only,
+    _resolve_draft_head_dim,
     build_draft_model,
     create_transformer_layer_config,
     load_draft_transformer_layer_config,
@@ -296,6 +297,83 @@ def test_create_layer_config_nemotron_h_verifier():
     config = _layer_config_for(verifier)
     assert config.rms_norm_eps == 3e-5
     assert config.hidden_act == "silu"
+
+
+# ---------------------------------------------------------------------------
+# MLA verifiers without an explicit head_dim
+# ---------------------------------------------------------------------------
+
+
+def _mla_verifier(**overrides) -> SimpleNamespace:
+    verifier = _make_verifier_namespace(
+        hidden_size=32,
+        num_attention_heads=4,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=8,
+        **overrides,
+    )
+    del verifier.head_dim
+    return verifier
+
+
+def _create_with_raw_config(verifier, raw_config, trust_remote_code=True):
+    with (
+        patch(
+            "speculators.train.cli.AutoConfig.from_pretrained",
+            return_value=verifier,
+        ),
+        patch(
+            "speculators.train.cli.PretrainedConfig.get_config_dict",
+            return_value=(raw_config, {}),
+        ) as load_raw_config,
+    ):
+        config = create_transformer_layer_config(
+            "target",
+            num_layers=1,
+            draft_arch="qwen3",
+            hidden_act="silu",
+            sliding_window=2048,
+            full_attention_indices=[0],
+            trust_remote_code=trust_remote_code,
+        )
+    return config, load_raw_config
+
+
+def test_create_layer_config_combines_mla_qk_head_dims():
+    """An MLA verifier without head_dim uses qk_nope_head_dim + qk_rope_head_dim."""
+    config, load_raw_config = _create_with_raw_config(
+        _mla_verifier(),
+        {"qk_nope_head_dim": 16, "qk_rope_head_dim": 8},
+    )
+    assert config.head_dim == 24
+    load_raw_config.assert_called_once_with("target", trust_remote_code=True)
+
+
+def test_create_layer_config_prefers_raw_head_dim_over_mla_sum():
+    """An explicitly saved head_dim wins over the MLA component dimensions."""
+    config, _ = _create_with_raw_config(
+        _mla_verifier(),
+        {"head_dim": 12, "qk_nope_head_dim": 16, "qk_rope_head_dim": 8},
+    )
+    assert config.head_dim == 12
+
+
+def test_create_layer_config_ignores_runtime_only_head_dim():
+    """A runtime-injected head_dim must not mask the saved MLA dimensions."""
+    verifier = _mla_verifier()
+    verifier.head_dim = 8  # injected by Transformers, absent from config.json
+    config, _ = _create_with_raw_config(
+        verifier,
+        {"qk_nope_head_dim": 16, "qk_rope_head_dim": 8},
+    )
+    assert config.head_dim == 24
+
+
+def test_resolve_draft_head_dim_returns_none_without_head_dim_or_mla():
+    """Without head_dim or MLA dimensions the caller falls back to hidden/heads."""
+    verifier = _make_verifier_namespace()
+    del verifier.head_dim
+    assert _resolve_draft_head_dim(verifier) is None
 
 
 # ---------------------------------------------------------------------------
