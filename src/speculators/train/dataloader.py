@@ -110,7 +110,7 @@ def create_train_val_loaders(
     total_seq_len: int,
     hidden_states_dtype: torch.dtype,
     transfer: HiddenStatesTransfer | None = None,
-    vllm_endpoint: str,
+    vllm_endpoint: str | list[str],
     on_missing: Literal["generate", "skip", "warn", "raise"],
     verifier_name_or_path: str,
     request_timeout: float | None,
@@ -159,10 +159,14 @@ def create_train_val_loaders(
     source_transfer = transfer or FileTransfer(train_records.datapath / "hidden_states")
     hidden_states_source: HiddenStatesSource
     if on_missing == "generate":
-        validate_vllm_model(vllm_endpoint, verifier_name_or_path)
+        endpoints = (
+            [vllm_endpoint] if isinstance(vllm_endpoint, str) else list(vllm_endpoint)
+        )
+        for endpoint in endpoints:
+            validate_vllm_model(endpoint, verifier_name_or_path)
         hidden_states_source = VllmHiddenStatesSource(
             transfer=source_transfer,
-            vllm_endpoint=vllm_endpoint,
+            vllm_endpoint=endpoints,
             model=verifier_name_or_path,
             request_timeout=request_timeout,
             max_retries=max_retries,

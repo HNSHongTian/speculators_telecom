@@ -14,6 +14,7 @@ from speculators.train.config.schema import (
     DFlash2Args,
     DFlashArgs,
     DraftArgs,
+    GenerationArgs,
     LossArgs,
     OptimizerArgs,
 )
@@ -179,3 +180,32 @@ def test_from_flat_accepts_partial_working_dict():
     assert recovered.draft.num_layers == 6
     # Untouched fields fall back to their schema defaults.
     assert recovered.trainer.epochs == 20
+
+
+def test_vllm_endpoint_accepts_multiple_urls():
+    config = TrainConfig.resolve(
+        [
+            "--verifier-name-or-path",
+            "target",
+            "--vllm-endpoint",
+            "http://10.0.0.11:8000/v1",
+            "http://10.0.0.12:8000/v1",
+        ]
+    )
+    assert config.flatten()["vllm_endpoint"] == [
+        "http://10.0.0.11:8000/v1",
+        "http://10.0.0.12:8000/v1",
+    ]
+
+
+def test_vllm_endpoint_defaults_to_one_url():
+    assert TrainConfig().flatten()["vllm_endpoint"] == ["http://localhost:8000/v1"]
+
+
+def test_vllm_endpoint_wraps_a_single_string():
+    assert GenerationArgs(vllm_endpoint="http://x/v1").vllm_endpoint == ["http://x/v1"]
+
+
+def test_vllm_endpoint_rejects_empty_urls():
+    with pytest.raises(ValueError, match="non-empty"):
+        GenerationArgs(vllm_endpoint=[""])

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import warnings
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +10,7 @@ from typing import Any, Literal, Protocol, cast
 
 import openai
 import torch
+from torch.utils.data import get_worker_info
 
 from hs_connectors import HiddenStatesTransfer
 from speculators.data_generation.offline import check_hidden_states
@@ -99,11 +101,15 @@ class OfflineHiddenStatesSource:
 
 
 class VllmHiddenStatesSource:
-    """Generate and retrieve hidden states from a vLLM endpoint.
+    """Generate and retrieve hidden states from one or more vLLM endpoints.
 
     This source always generates a sample. Cache-miss handling belongs to
     :class:`OfflineHiddenStatesSource`; this object owns the vLLM round trip,
     validation, cleanup, and generation recovery.
+
+    Multiple endpoints are load-balanced round-robin. Each DataLoader worker
+    starts at a rank/worker-specific offset so the distribution stays even
+    without cross-process synchronization.
     """
 
     def __init__(
@@ -111,7 +117,7 @@ class VllmHiddenStatesSource:
         *,
         transfer: HiddenStatesTransfer,
         model: str,
-        vllm_endpoint: str = "http://localhost:8000/v1",
+        vllm_endpoint: str | Sequence[str] = "http://localhost:8000/v1",
         request_timeout: float | None = DEFAULT_REQUEST_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
         generation_validation_retries: int = 2,
@@ -121,13 +127,23 @@ class VllmHiddenStatesSource:
         if max_transfer_workers <= 0:
             raise ValueError("max_transfer_workers must be > 0")
 
+        endpoints = (
+            [vllm_endpoint] if isinstance(vllm_endpoint, str) else list(vllm_endpoint)
+        )
+        endpoints = [endpoint.strip() for endpoint in endpoints]
+        if not endpoints or any(not endpoint for endpoint in endpoints):
+            raise ValueError("vllm_endpoint must contain at least one non-empty URL")
+
         self.transfer = transfer
-        self.vllm_endpoint = vllm_endpoint
+        self.vllm_endpoints = endpoints
+        # Backwards-compatible alias for callers that inspect a single endpoint.
+        self.vllm_endpoint = endpoints[0]
         self.model = model
         self.request_timeout = request_timeout
         self.max_retries = max_retries
         self.max_transfer_workers = max_transfer_workers
-        self.client: openai.AsyncOpenAI | None = None
+        self.clients: list[openai.AsyncOpenAI | None] = [None] * len(endpoints)
+        self._request_count = 0
         self._runner: asyncio.Runner | None = None
         self._transfer_executor: ThreadPoolExecutor | None = None
         self._is_setup = False
@@ -136,17 +152,27 @@ class VllmHiddenStatesSource:
             max_consecutive_failures=max_consecutive_generation_failures,
         )
 
+    @property
+    def client(self) -> openai.AsyncOpenAI | None:
+        """Backwards-compatible alias for the first endpoint's client."""
+        return self.clients[0]
+
+    @client.setter
+    def client(self, value: openai.AsyncOpenAI | None) -> None:
+        self.clients[0] = value
+
     def _setup(self) -> None:
         if self._is_setup:
             return
 
-        if self.client is None:
-            self.transfer.setup()
-            self.client = openai.AsyncOpenAI(
-                base_url=self.vllm_endpoint,
-                api_key="EMPTY",
-                max_retries=0,
-            )
+        self.transfer.setup()
+        for index, endpoint in enumerate(self.vllm_endpoints):
+            if self.clients[index] is None:
+                self.clients[index] = openai.AsyncOpenAI(
+                    base_url=endpoint,
+                    api_key="EMPTY",
+                    max_retries=0,
+                )
         if self._runner is None:
             self._runner = asyncio.Runner()
         if self._transfer_executor is None:
@@ -155,6 +181,22 @@ class VllmHiddenStatesSource:
                 thread_name_prefix="speculators-hidden-state-transfer",
             )
         self._is_setup = True
+
+    def _worker_slot(self) -> int:
+        """Stable per-worker index used to stagger the endpoint round-robin."""
+        try:
+            rank = int(os.environ.get("RANK", "0"))
+        except ValueError:
+            rank = 0
+        worker_info = get_worker_info()
+        if worker_info is None:
+            return rank
+        return rank * worker_info.num_workers + worker_info.id
+
+    def _next_endpoint_index(self) -> int:
+        index = (self._worker_slot() + self._request_count) % len(self.vllm_endpoints)
+        self._request_count += 1
+        return index
 
     def _load_generated(
         self,
@@ -214,18 +256,22 @@ class VllmHiddenStatesSource:
         records: Sequence[DatasetRecord],
     ) -> list[HiddenStateResult]:
         """Run one independent worker for each record in the batch."""
-        if self.client is None or self._transfer_executor is None:
+        if self._transfer_executor is None:
             raise RuntimeError("Hidden-state source was not set up")
-        tasks = [
-            asyncio.create_task(
-                self._worker(
-                    self.client,
-                    record,
-                    self._transfer_executor,
+        tasks = []
+        for record in records:
+            client = self.clients[self._next_endpoint_index()]
+            if client is None:  # pragma: no cover - _setup creates every client
+                raise RuntimeError("Hidden-state source was not set up")
+            tasks.append(
+                asyncio.create_task(
+                    self._worker(
+                        client,
+                        record,
+                        self._transfer_executor,
+                    )
                 )
             )
-            for record in records
-        ]
         try:
             results = await asyncio.gather(*tasks, return_exceptions=True)
         except asyncio.CancelledError:
@@ -270,9 +316,9 @@ class VllmHiddenStatesSource:
         )
 
     def close(self) -> None:
-        """Close the lazily-created vLLM client, if any."""
+        """Close the lazily-created vLLM clients, if any."""
         if (
-            self.client is None
+            all(client is None for client in self.clients)
             and self._runner is None
             and self._transfer_executor is None
         ):
@@ -280,11 +326,12 @@ class VllmHiddenStatesSource:
 
         if self._runner is None:
             self._runner = asyncio.Runner()
-        if self.client is not None:
-            self._runner.run(self.client.close())
+        for client in self.clients:
+            if client is not None:
+                self._runner.run(client.close())
         if self._transfer_executor is not None:
             self._transfer_executor.shutdown(wait=True, cancel_futures=True)
-        self.client = None
+        self.clients = [None] * len(self.vllm_endpoints)
         self._transfer_executor = None
         self._is_setup = False
         self._runner.close()

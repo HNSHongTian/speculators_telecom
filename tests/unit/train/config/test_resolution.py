@@ -558,7 +558,7 @@ RECIPES: dict[str, dict] = {
     "dflash_qwen3_8b_ultrachat_online_5k.sh": {
         "verifier_name_or_path": "Qwen/Qwen3-8B",
         "data_path": "./output/dflash_qwen3_8b_ultrachat_200k_regen",
-        "vllm_endpoint": "http://localhost:8000/v1",
+        "vllm_endpoint": ["http://localhost:8000/v1"],
         "save_path": "./output/dflash_qwen3_8b_ultrachat_200k_regen/checkpoints",
         "draft_vocab_size": 32000,
         "epochs": 5,
@@ -574,7 +574,7 @@ RECIPES: dict[str, dict] = {
     "dflash_qwen3_8b_ultrachat_online_5k_bestpractices.sh": {
         "verifier_name_or_path": "Qwen/Qwen3-8B",
         "data_path": "./output/dflash_qwen3_8b_ultrachat_200k_regen_bestpractices",
-        "vllm_endpoint": "http://localhost:8000/v1",
+        "vllm_endpoint": ["http://localhost:8000/v1"],
         "save_path": (
             "./output/dflash_qwen3_8b_ultrachat_200k_regen_bestpractices/checkpoints"
         ),
@@ -594,7 +594,7 @@ RECIPES: dict[str, dict] = {
     "dflash2_qwen3_8b_ultrachat_online_5k.sh": {
         "verifier_name_or_path": "Qwen/Qwen3-8B",
         "data_path": "./output/dflash2_qwen3_8b_ultrachat_200k_regen",
-        "vllm_endpoint": "http://localhost:8000/v1",
+        "vllm_endpoint": ["http://localhost:8000/v1"],
         "save_path": "./output/dflash2_qwen3_8b_ultrachat_200k_regen/checkpoints",
         "epochs": 5,
         "lr": 3e-4,
@@ -609,7 +609,7 @@ RECIPES: dict[str, dict] = {
     "dspark_qwen3_0_6b_sharegpt_online.sh": {
         "verifier_name_or_path": "Qwen/Qwen3-0.6B",
         "data_path": "./output/dspark_qwen3_0_6b_sharegpt",
-        "vllm_endpoint": "http://localhost:8000/v1",
+        "vllm_endpoint": ["http://localhost:8000/v1"],
         "save_path": "./output/dspark_qwen3_0_6b_sharegpt/checkpoints",
         "draft_vocab_size": 32000,
         "epochs": 5,
@@ -642,7 +642,7 @@ RECIPES: dict[str, dict] = {
     "eagle3_qwen3_8b_ultrachat_online_5k.sh": {
         "verifier_name_or_path": "Qwen/Qwen3-8B",
         "data_path": "./output",
-        "vllm_endpoint": "http://localhost:8000/v1",
+        "vllm_endpoint": ["http://localhost:8000/v1"],
         "save_path": "./output/checkpoints",
         "draft_vocab_size": 32000,
         "epochs": 5,
@@ -653,7 +653,7 @@ RECIPES: dict[str, dict] = {
     "mtp_qwen3_5_9b_gsm8k_online.sh": {
         "verifier_name_or_path": "Qwen/Qwen3.5-9B",
         "data_path": "./output",
-        "vllm_endpoint": "http://localhost:8000/v1",
+        "vllm_endpoint": ["http://localhost:8000/v1"],
         "save_path": "./output/checkpoints",
         "speculator_type": "mtp",
         "num_speculative_steps": 3,

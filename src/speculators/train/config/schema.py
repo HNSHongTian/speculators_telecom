@@ -258,14 +258,29 @@ class DataArgs(_Group):
 
 
 class GenerationArgs(_Group):
-    """On-demand hidden-state generation against a vLLM endpoint."""
+    """On-demand hidden-state generation against one or more vLLM endpoints."""
 
-    vllm_endpoint: str = Field(
-        default="http://localhost:8000/v1",
-        description="vLLM endpoint used to generate hidden states on demand when "
-        "--on-missing=generate. The vLLM instance "
-        "must cache hidden states to a location reachable from the training instance.",
+    vllm_endpoint: list[str] = Field(
+        default_factory=lambda: ["http://localhost:8000/v1"],
+        description="One or more vLLM endpoints used to generate hidden states on "
+        "demand when --on-missing=generate. Requests are distributed round-robin "
+        "across training ranks and DataLoader workers. Every instance must cache "
+        "hidden states to a location reachable from the training instance.",
     )
+
+    @field_validator("vllm_endpoint", mode="before")
+    @classmethod
+    def _normalize_vllm_endpoint(cls, value: Any) -> Any:
+        """Accept a single URL (older configs) or a list of URLs."""
+        if isinstance(value, str):
+            value = [value]
+        if isinstance(value, (list, tuple)):
+            endpoints = [str(endpoint).strip() for endpoint in value]
+            if not endpoints or any(not endpoint for endpoint in endpoints):
+                raise ValueError("vllm_endpoint must contain non-empty URLs")
+            return endpoints
+        return value
+
     on_missing: Literal["generate", "skip", "warn", "raise"] = Field(
         default="generate",
         description="Hidden-state source and offline cache-miss policy. 'generate' "

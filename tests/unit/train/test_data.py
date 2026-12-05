@@ -662,3 +662,64 @@ def test_getitems_keeps_valid_samples_when_one_generation_fails(tmp_path):
     client = source.client
     assert isinstance(client, _QueuedAsyncOpenAI)
     assert client.requests == [[1, 2, 3], [1, 2, 3]]
+
+
+def _records(count: int) -> list[DatasetRecord]:
+    return [
+        DatasetRecord(
+            input_ids=torch.tensor([1, 2, 3]),
+            loss_mask=torch.ones(3, dtype=torch.bool),
+            seq_len=3,
+            storage_index=index,
+        )
+        for index in range(count)
+    ]
+
+
+def test_vllm_source_round_robins_endpoints(monkeypatch):
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.setattr(source_module, "get_worker_info", lambda: None)
+    transfer = _SequenceTransfer([_valid_generated_sample()] * 3)
+    source = source_module.VllmHiddenStatesSource(
+        transfer=transfer,  # type: ignore[arg-type]
+        model="model",
+        vllm_endpoint=["http://a/v1", "http://b/v1"],
+        generation_validation_retries=0,
+    )
+    first, second = _QueuedAsyncOpenAI(["0", "2"]), _QueuedAsyncOpenAI(["1"])
+    source.clients = [first, second]  # type: ignore[list-item]
+    source._setup()
+
+    try:
+        source.get_batch(_records(3))
+    finally:
+        source.close()
+
+    assert first.requests == [[1, 2, 3], [1, 2, 3]]
+    assert second.requests == [[1, 2, 3]]
+
+
+def test_vllm_source_staggers_endpoint_start_by_rank_and_worker(monkeypatch):
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setattr(
+        source_module,
+        "get_worker_info",
+        lambda: SimpleNamespace(num_workers=2, id=1),
+    )
+    source = source_module.VllmHiddenStatesSource(
+        transfer=_SequenceTransfer([]),  # type: ignore[arg-type]
+        model="model",
+        vllm_endpoint=["http://a/v1", "http://b/v1"],
+    )
+
+    # slot = rank * num_workers + worker_id = 3; 3 % 2 == 1.
+    assert [source._next_endpoint_index() for _ in range(3)] == [1, 0, 1]
+
+
+def test_vllm_source_rejects_empty_endpoint_list():
+    with pytest.raises(ValueError, match="non-empty URL"):
+        source_module.VllmHiddenStatesSource(
+            transfer=_SequenceTransfer([]),  # type: ignore[arg-type]
+            model="model",
+            vllm_endpoint=[""],
+        )
