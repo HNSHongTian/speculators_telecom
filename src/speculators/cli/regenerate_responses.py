@@ -52,15 +52,17 @@ def _conversation_messages(row: dict[str, Any]) -> list:
 
 def _message_role_content(m: dict) -> tuple[str | None, Any]:
     """Canonical ``(role, content)`` for a message across the role/content and
-    from/value schemas. ``role`` collapses ``human`` to ``user``; ``system``,
-    ``developer``, and ``tool`` pass through; anything else (assistant/gpt)
-    returns ``None``."""
+    from/value schemas. ``role`` collapses ``human`` to ``user`` and ``gpt`` to
+    ``assistant``; ``system``, ``developer``, and ``tool`` pass through;
+    anything else returns ``None``."""
     role = m.get("role") or m.get("from")
     content = m.get("content")
     if content is None:
         content = m.get("value")
     if role in ("user", "human"):
         return "user", content
+    if role in ("assistant", "gpt"):
+        return "assistant", content
     if role in ("system", "developer", "tool"):
         return role, content
     return None, content
@@ -73,7 +75,9 @@ def extract_conversation(
 
     Walks a ``messages``/``conversations`` field (role/content or from/value
     schema). System, developer, and user turns drive regeneration; the original
-    assistant turns are dropped and regenerated. Each tool-result turn is captured as a
+    assistant turn after each user turn is retained as ``original_assistant`` so
+    later turns can be regenerated against the source conversation history
+    instead of earlier regenerated text. Each tool-result turn is captured as a
     ``(content, tool_names)`` pair, where ``tool_names`` are the tools that
     result answers (read from its ``<tool_response>`` payload) -- used to guard
     the positional splice against a call for a different tool. Rows without a
@@ -82,15 +86,24 @@ def extract_conversation(
     """
     turns: list[dict[str, Any]] = []
     results: list[tuple[Any, list[str]]] = []
+    current_user_turn: dict[str, Any] | None = None
     for m in _conversation_messages(row):
         if not isinstance(m, dict):
             continue
         role, content = _message_role_content(m)
         if role in ("system", "developer", "user") and content:
-            turns.append({"role": role, "content": content})
+            turn = {"role": role, "content": content}
+            turns.append(turn)
+            current_user_turn = turn if role == "user" else None
+        elif role == "assistant" and content is not None and current_user_turn:
+            # If a tool-using source turn contains both an assistant tool call
+            # and a final assistant answer, the last textual answer is the one
+            # that should represent this completed turn in later history.
+            current_user_turn["original_assistant"] = content
         elif role == "tool" and content is not None:
             results.append((content, _tool_result_names(content)))
-        # original assistant/gpt turns are dropped and regenerated
+        # original assistant turns are not regenerated as turns themselves; they
+        # are kept as the history source for later user turns.
     if any(turn["role"] == "user" for turn in turns):
         return turns, results
 
@@ -400,7 +413,7 @@ def _sample_from_response(
     return sample, assistant_msg, tool_calls
 
 
-async def regenerate_conversation(
+async def regenerate_conversation(  # noqa: C901
     post_fn,
     item: dict[str, Any],
     *,
@@ -418,7 +431,10 @@ async def regenerate_conversation(
     Each target generation -- a tool call *or* a final answer -- is one boundary
     row (loss_mask 0 over the prompt, 1 over the generated tokens). Tool calls
     are not executed: the target's i-th regenerated call is paired with the i-th
-    cached result from the source row.
+    cached result from the source row. After a user turn is regenerated, its
+    regenerated trajectory is replaced by that turn's original assistant response
+    before the next user turn is requested, so every target is regenerated
+    against the source conversation history rather than earlier regenerated text.
 
     Returns whether the conversation was truncated -- which happens when a call
     cannot be paired 1:1 with a cached result (results exhausted, a parallel
@@ -440,6 +456,7 @@ async def regenerate_conversation(
             continue
 
         prefix.append({"role": "user", "content": turn["content"]})
+        turn_prefix_len = len(prefix)
 
         # Tool-call loop: a tool call splices a cached result and continues;
         # a final answer ends the turn.
@@ -511,6 +528,14 @@ async def regenerate_conversation(
 
         if truncated:
             break
+
+        original_assistant = turn.get("original_assistant")
+        if original_assistant is not None:
+            # Keep the user message but discard this turn's regenerated
+            # assistant/tool trajectory from the history seen by later turns.
+            prefix[turn_prefix_len:] = [
+                {"role": "assistant", "content": original_assistant}
+            ]
 
     return truncated
 
@@ -654,6 +679,91 @@ async def _worker(
             queue.task_done()
 
 
+def resolve_dataset_files(dataset_paths: list[str]) -> tuple[str, list[str]]:
+    """Resolve local dataset files and infer the Hugging Face loader format.
+
+    Each input may be a file or directory. Directories are searched
+    recursively. Files are de-duplicated and sorted to make ``--limit`` and
+    ``--resume`` deterministic across runs.
+
+    Returns:
+        A ``(format, files)`` tuple, where format is ``"parquet"`` or
+        ``"json"`` and files contains absolute paths.
+    """
+    resolved: set[Path] = set()
+    supported_suffixes = {".parquet", ".json", ".jsonl"}
+
+    for raw_path in dataset_paths:
+        path = Path(raw_path).expanduser()
+        if path.is_file():
+            if path.suffix.lower() not in supported_suffixes:
+                raise ValueError(
+                    f"Unsupported local dataset file: {path}. Expected one of "
+                    ".parquet, .json, or .jsonl."
+                )
+            resolved.add(path.resolve())
+            continue
+
+        if path.is_dir():
+            resolved.update(
+                child.resolve()
+                for child in path.rglob("*")
+                if child.is_file() and child.suffix.lower() in supported_suffixes
+            )
+            continue
+
+        raise FileNotFoundError(f"Local dataset path does not exist: {path}")
+
+    files = sorted(resolved, key=str)
+    if not files:
+        raise ValueError(
+            "No .parquet, .json, or .jsonl files were found in --dataset-path"
+        )
+
+    suffixes = {path.suffix.lower() for path in files}
+    if suffixes == {".parquet"}:
+        dataset_format = "parquet"
+    elif suffixes <= {".json", ".jsonl"}:
+        dataset_format = "json"
+    else:
+        raise ValueError(
+            "Do not mix Parquet and JSON inputs in one --dataset-path; found "
+            f"suffixes: {sorted(suffixes)}"
+        )
+
+    return dataset_format, [str(path) for path in files]
+
+
+def load_local_dataset(
+    dataset_name: str, dataset_paths: list[str]
+) -> tuple[DatasetConfig, Any, str, str]:
+    """Load local Parquet/JSON files instead of the configured dataset.
+
+    ``--dataset`` still selects the prompt field and normalization callback when
+    it names a preset; otherwise a neutral config is used for the local files.
+
+    Returns ``(dataset_config, dataset, split, source_label)``.
+    """
+    dataset_format, data_files = resolve_dataset_files(dataset_paths)
+    dataset = load_dataset(
+        dataset_format,
+        data_files=data_files,
+        split="train",
+        streaming=True,
+    )
+    if dataset_name in REGEN_DATASETS:
+        config = DATASET_CONFIGS[dataset_name]
+    else:
+        config = DatasetConfig(
+            name=Path(data_files[0]).stem,
+            hf_path=data_files[0],
+            split="train",
+            prompt_field="prompt",
+        )
+    source_label = f"local {dataset_format} ({len(data_files)} file(s))"
+    return config, dataset, "train", source_label
+
+
 def load_input_dataset(
     dataset_name: str, split: str | None, subset: str | None
 ) -> tuple[DatasetConfig, Any, str]:
@@ -684,6 +794,7 @@ async def _run(  # noqa: C901
     endpoint: str,
     model: str | None,
     dataset_name: str,
+    dataset_path: list[str] | None,
     split: str | None,
     subset: str | None,
     limit: int | None,
@@ -716,8 +827,15 @@ async def _run(  # noqa: C901
     # Decoder for the review-only `text` twin; see build_detokenizer.
     detokenize = build_detokenizer(model)
 
-    dataset_config, hf_dataset, split = load_input_dataset(dataset_name, split, subset)
-    dataset_id = dataset_config.hf_path
+    if dataset_path:
+        dataset_config, hf_dataset, split, dataset_id = load_local_dataset(
+            dataset_name, dataset_path
+        )
+    else:
+        dataset_config, hf_dataset, split = load_input_dataset(
+            dataset_name, split, subset
+        )
+        dataset_id = dataset_config.hf_path
 
     # Generate output filename if not specified
     if outfile is None:
@@ -914,6 +1032,18 @@ def regenerate_responses(
             callback=_validate_dataset,
         ),
     ] = "ultrachat",
+    dataset_path: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--dataset-path",
+            help=(
+                "Local .parquet/.json/.jsonl files or directories to load "
+                "instead of --dataset. Repeat the option to combine inputs; "
+                "directories are searched recursively. Do not mix Parquet and "
+                "JSON in one run."
+            ),
+        ),
+    ] = None,
     split: Annotated[
         str | None,
         typer.Option(
@@ -1047,6 +1177,7 @@ def regenerate_responses(
                 endpoint=endpoint,
                 model=model,
                 dataset_name=dataset,
+                dataset_path=dataset_path,
                 split=split,
                 subset=subset,
                 limit=limit,

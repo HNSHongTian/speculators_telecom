@@ -27,6 +27,7 @@ from speculators.cli.regenerate_responses import (
     load_seen,
     prepare_row,
     regenerate_conversation,
+    resolve_dataset_files,
 )
 from speculators.data_generation import vllm_client
 from speculators.data_generation.configs import DATASET_CONFIGS, DatasetConfig
@@ -95,32 +96,44 @@ _EXTRACT_CASES = [
         _ULTRACHAT_ROW,
         "prompt",
         [
-            {"role": "user", "content": "Tell me about photosynthesis."},
-            {"role": "user", "content": "Now summarize it in one line."},
+            {
+                "role": "user",
+                "content": "Tell me about photosynthesis.",
+                "original_assistant": "<original answer to drop>",
+            },
+            {
+                "role": "user",
+                "content": "Now summarize it in one line.",
+                "original_assistant": "<original answer to drop>",
+            },
         ],
-        id="ultrachat_messages_multiturn_drops_assistant",
+        id="ultrachat_messages_multiturn_keeps_source_answers",
     ),
     pytest.param(
         _SYSTEM_PROMPTED_ROW,
         "prompt",
         [
             {"role": "system", "content": "You are a terse assistant."},
-            {"role": "user", "content": "Hi"},
+            {
+                "role": "user",
+                "content": "Hi",
+                "original_assistant": "<original answer to drop>",
+            },
         ],
         id="system_prompt_preserved",
     ),
     pytest.param(
         _MAGPIE_ROW,
         "instruction",
-        [{"role": "user", "content": "Solve 2+2."}],
+        [{"role": "user", "content": "Solve 2+2.", "original_assistant": "4"}],
         id="magpie_uses_conversations_not_instruction",
     ),
     pytest.param(
         _OPEN_PERFECTBLEND_ROW,
         "missing_field",
         [
-            {"role": "user", "content": "h1"},
-            {"role": "user", "content": "h2"},
+            {"role": "user", "content": "h1", "original_assistant": "g1"},
+            {"role": "user", "content": "h2", "original_assistant": "g2"},
         ],
         id="open_perfectblend_from_value_multiturn",
     ),
@@ -171,7 +184,11 @@ _EXTRACT_CASES = [
         "prompt",
         [
             {"role": "developer", "content": "You are a coding tutor."},
-            {"role": "user", "content": "Hello"},
+            {
+                "role": "user",
+                "content": "Hello",
+                "original_assistant": "<original answer to drop>",
+            },
         ],
         id="developer_prompt_preserved",
     ),
@@ -186,7 +203,11 @@ _EXTRACT_CASES = [
         "prompt",
         [
             {"role": "developer", "content": "Be concise."},
-            {"role": "user", "content": "Hi"},
+            {
+                "role": "user",
+                "content": "Hi",
+                "original_assistant": "<original answer to drop>",
+            },
         ],
         id="developer_from_value_preserved",
     ),
@@ -735,7 +756,11 @@ def test_extract_conversation_pairs_hermes_results_with_tool_names():
     turns, results = extract_conversation(row, None)
     assert turns == [
         {"role": "system", "content": "sys"},
-        {"role": "user", "content": "weather?"},
+        {
+            "role": "user",
+            "content": "weather?",
+            "original_assistant": "It is 15C.",
+        },
     ]
     assert len(results) == 1
     content, names = results[0]
@@ -896,6 +921,76 @@ def test_regenerate_conversation_preserves_developer_prefix():
     ]
 
 
+def test_regenerate_uses_source_assistant_history_for_later_turns():
+    """A completed turn's regenerated trajectory is replaced by the source answer
+    before the next turn is requested, so later turns see the source history."""
+    item = {
+        "idx": 0,
+        "primary_id": "src0",
+        "turns": [
+            {
+                "role": "user",
+                "content": "Hello",
+                "original_assistant": "source answer",
+            },
+            {"role": "user", "content": "Bye"},
+        ],
+    }
+    responses = [
+        _response(prompt_token_ids=[1, 2], token_ids=[3], content="regenerated"),
+        _response(prompt_token_ids=[1, 2, 3, 4, 5], token_ids=[6], content="done"),
+    ]
+    samples, truncated, sent = _regen(item, responses)
+
+    assert not truncated
+    assert len(samples) == 2
+    assert sent[1]["messages"] == [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "source answer"},
+        {"role": "user", "content": "Bye"},
+    ]
+
+
+def test_resolve_dataset_files_accepts_json_files_and_directories(tmp_path):
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (tmp_path / "a.jsonl").write_text("")
+    (nested / "b.json").write_text("")
+    (nested / "ignored.txt").write_text("")
+
+    dataset_format, files = resolve_dataset_files([str(tmp_path)])
+
+    assert dataset_format == "json"
+    assert files == sorted(
+        [str((tmp_path / "a.jsonl").resolve()), str((nested / "b.json").resolve())]
+    )
+
+
+def test_resolve_dataset_files_detects_parquet_without_loading(tmp_path):
+    (tmp_path / "a.parquet").touch()
+    (tmp_path / "b.parquet").touch()
+
+    dataset_format, files = resolve_dataset_files([str(tmp_path)])
+
+    assert dataset_format == "parquet"
+    assert len(files) == 2
+
+
+def test_resolve_dataset_files_rejects_mixed_formats(tmp_path):
+    (tmp_path / "a.parquet").touch()
+    (tmp_path / "b.jsonl").touch()
+
+    with pytest.raises(ValueError, match="Do not mix Parquet and JSON"):
+        resolve_dataset_files([str(tmp_path)])
+
+
+def test_resolve_dataset_files_rejects_unsupported_file(tmp_path):
+    path = tmp_path / "data.csv"
+    path.touch()
+    with pytest.raises(ValueError, match="Unsupported local dataset file"):
+        resolve_dataset_files([str(path)])
+
+
 def test_regenerate_splices_cached_result_after_regenerated_call():
     item = {
         "idx": 1,
@@ -1005,7 +1100,13 @@ def test_prepare_row_normalizes_like_off_policy():
     result = prepare_row(row, DATASET_CONFIGS["nemotron"])
     assert result is not None
     _, turns, _ = result
-    assert turns == [{"role": "user", "content": "Hi"}]
+    assert turns == [
+        {
+            "role": "user",
+            "content": "Hi",
+            "original_assistant": "<original answer to drop>",
+        }
+    ]
 
 
 def test_prepare_row_applies_filter_fn():

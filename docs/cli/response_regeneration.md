@@ -1,6 +1,6 @@
 # regenerate-responses
 
-Regenerates assistant responses in existing datasets using a vLLM-served model. Given a dataset containing conversations (e.g., Magpie, UltraChat, GSM8K), this pipeline extracts conversation turns, regenerates each assistant response turn-by-turn against the model's own prior outputs, and produces speculator-format training samples. For multi-turn conversations, each turn conditions on the regenerated history, producing on-policy training data.
+Regenerates assistant responses in existing datasets using a vLLM-served model. Given a dataset containing conversations (e.g., Magpie, UltraChat, GSM8K), this pipeline extracts conversation turns, regenerates each assistant response turn-by-turn, and produces speculator-format training samples. For multi-turn conversations, each turn conditions on the source conversation history: after a turn is regenerated, its regenerated text is replaced by the source assistant response before the next turn is requested.
 
 The pipeline consists of two entry points:
 
@@ -61,8 +61,8 @@ Extracts conversation turns from a dataset, regenerates each assistant response 
 
 ### Features
 
-- **Multi-turn support** — detects `messages`/`conversations` fields and regenerates each assistant turn against the model's own prior responses
-- **Local file support** for JSON/JSONL prompt datasets
+- **Multi-turn support** — detects `messages`/`conversations` fields and regenerates each assistant turn against the source conversation history
+- **Local file support** for JSON/JSONL prompt datasets, plus `--dataset-path` for Parquet/JSON files and directories
 - **Auto-detects model** from vLLM server (no need to specify `--model`)
 - **Resume capability** to skip already-processed conversations
 - **Async processing** with configurable concurrency
@@ -82,7 +82,7 @@ Pass a local `.json` or `.jsonl` file to `--dataset` to regenerate its responses
 - `messages`: a non-empty list of message objects.
 - `conversations`: a non-empty list of message objects.
 
-Message objects may use OpenAI-style `role`/`content` keys or ShareGPT-style `from`/`value` keys. The recognized input roles are `system`, `user`, and `human`; `human` is normalized to `user`. Existing `assistant`/`gpt` turns are discarded and regenerated. `tool` messages are retained as cached results for tool-call regeneration.
+Message objects may use OpenAI-style `role`/`content` keys or ShareGPT-style `from`/`value` keys. The recognized input roles are `system`, `developer`, `user`, and `human`; `human` is normalized to `user`. Existing `assistant`/`gpt` turns are kept only as the source history for later turns; each turn's own response is regenerated. `tool` messages are retained as cached results for tool-call regeneration.
 
 For example, `my_prompts.jsonl` may contain:
 
@@ -101,11 +101,24 @@ speculators regenerate-responses \
 
 Column names such as `instruction`, `question`, and `text` are not inferred. Convert those rows to one of the schemas above or use a registered dataset preset with a normalization function.
 
+For Parquet inputs or directories of files, use `--dataset-path` instead (repeatable):
+
+```bash
+speculators regenerate-responses \
+  --dataset sharegpt \
+  --dataset-path ./sharegpt_shards/ \
+  --dataset-path ./extra.jsonl
+```
+
+Directories are searched recursively; files are de-duplicated and sorted so `--limit` and `--resume` stay deterministic. Do not mix Parquet and JSON in one run. `--dataset` still selects the prompt field and normalization callback when it names a preset, so pick one whose schema matches your files.
+
 ### Arguments
 
 #### Data Arguments
 
 - **`--dataset`** (str, default: `ultrachat`) Registered dataset preset (see [Supported Datasets](#supported-datasets)) or local JSON/JSONL file (see [Local Files](#local-files)). `--split` and `--subset` do not apply to local files.
+
+- **`--dataset-path`** (str, repeatable) Local Parquet/JSON/JSONL files or directories to load instead of the `--dataset` source. Directories are searched recursively; all inputs in one run must share one format. `--dataset` still selects the prompt field and normalization callback.
 
 - **`--split`** (str, default: preset-specific) Dataset split. Defaults to the preset's split.
 
@@ -189,7 +202,7 @@ Rows are in speculator format and ready for training: one row per target generat
 ```
 
 - `loss_mask` is `0` over the prompt and `1` over the generated tokens. This *is* the generation boundary, so training applies no further masking.
-- A conversation yields one row per target generation, each carrying the history before it. Generation `k`'s row is `{primary_id}_gen{k}`. A plain assistant turn is one generation; a turn that calls a tool is two or more (see [Tool calls](#tool-calls)).
+- A conversation yields one row per target generation, each carrying the source conversation history before it. Generation `k`'s row is `{primary_id}_gen{k}`. A plain assistant turn is one generation; a turn that calls a tool is two or more (see [Tool calls](#tool-calls)).
 - `primary_id` is the conversation's stable id, used by `--resume`. The row `id` is generation-suffixed and never matches it.
 - `is_tool_call` marks a row whose generated tokens are a tool call rather than a final answer.
 - `text` is a human-readable decode of `input_ids` (`tokenizer.decode`, special tokens kept) for review only — faithful to the tokens by construction. Training drops it.
